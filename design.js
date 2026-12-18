@@ -1,12 +1,22 @@
-// Shared with SceneDesign::Change. The settings block stays opaque to JavaScript.
+// Shared with QtieWebDesign::Change in native/web/web_design_settings.h.
 const changes = {
-  live: 15, crop: 16, pickBackground: 32, pickCircle: 64, editCrop: 128,
-  removeBackground: 256, removeCircle: 512, close: 1024, applyCrop: 2048, cancelCrop: 4096
+  live: 0x3f,
+  crop: 1 << 6,
+  pickBackground: 1 << 8,
+  removeBackground: 1 << 9,
+  pickEmblem: 1 << 10,
+  editCrop: 1 << 11,
+  resetEmblem: 1 << 12,
+  resetPreset: 1 << 13,
+  close: 1 << 14,
+  applyCrop: 1 << 15,
+  cancelCrop: 1 << 16
 };
+
 const keys = ['', 'Tab', 'ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Enter', 'Escape', ' ',
   'Backspace', 'Delete', 'Home', 'End', 'PageUp', 'PageDown', 'a', 'c', 'v', 'x', 'y', 'z'];
 
-function artworkCanvas(source, maximum = 4096) {
+function artworkCanvas(source, maximum = 2048) {
   if (source instanceof ImageData) {
     const original = document.createElement('canvas');
     original.width = source.width;
@@ -45,9 +55,9 @@ export function bindDesignMenu(scene, draw) {
   let session = 0, animation = 0, previousFrame = 0;
   let pointer = null, pending = false, cropImage = null, replacement = null;
 
-  function panelLimits({width, height}) {
+  function panelLimits({ width, height }) {
     const viewport = document.documentElement;
-    return {right: viewport.clientWidth - width, bottom: viewport.clientHeight - height};
+    return { right: viewport.clientWidth - width, bottom: viewport.clientHeight - height };
   }
   function placePanel(x, y, limits) {
     const left = Math.max(0, Math.min(x, limits.right));
@@ -63,16 +73,18 @@ export function bindDesignMenu(scene, draw) {
   }
 
   function setStatus(message = '', busy = false) {
-    if (available) menu.ccall('menu_status', null, ['string', 'number'], [message, busy]);
+    if (available) menu.ccall('menu_status', null, ['string', 'number'], [message, busy ? 1 : 0]);
   }
   function sync() {
     if (!available) return;
-    sceneAddress = scene._design_settings();
+    sceneAddress = scene._qtie_design_settings();
     menu.HEAPU8.set(scene.HEAPU8.subarray(sceneAddress, sceneAddress + settingsSize), settingsAddress);
   }
   function transfer(flags, settings = menu.HEAPU8.subarray(settingsAddress, settingsAddress + settingsSize)) {
+    sceneAddress = scene._qtie_design_settings();
     scene.HEAPU8.set(settings, sceneAddress);
-    scene._design_changes(flags);
+    scene._qtie_design_apply(flags);
+    if (flags & (1 << 1)) sync(); // Refresh palette swatches if waveStyle changed
   }
   function endCrop() {
     if (available) menu._menu_end_crop();
@@ -83,27 +95,28 @@ export function bindDesignMenu(scene, draw) {
     cancelAnimationFrame(animation);
     endCrop();
     if (pointer) {
-      if (canvas.hasPointerCapture(pointer.id)) canvas.releasePointerCapture(pointer.id);
+      try { if (canvas.hasPointerCapture(pointer.id)) canvas.releasePointerCapture(pointer.id); } catch {}
       pointer = null;
     }
     if (available) {
-      menu._menu_button(false);
-      menu._menu_focus(false);
+      menu._menu_button(0);
+      menu._menu_focus(0);
     }
     panel.hidden = true;
     toggle.setAttribute('aria-expanded', 'false');
-    (byId('player-panel').inert ? byId('player-toggle') : toggle).focus({preventScroll: true});
+    (byId('player-panel').inert ? byId('player-toggle') : toggle).focus({ preventScroll: true });
   }
   function startCrop(source, isNew) {
-    // The editor needs only a preview texture. The scene keeps the full artwork.
-    const preview = artworkCanvas(source, 2048);
-    const {width, height} = preview;
-    const {data} = preview.getContext('2d').getImageData(0, 0, width, height);
+    const preview = artworkCanvas(source, 1024);
+    const { width, height } = preview;
+    const { data } = preview.getContext('2d').getImageData(0, 0, width, height);
     const address = menu._malloc(data.length);
-    if (!address) throw new Error('The circle image is too large to preview.');
+    if (!address) throw new Error('The emblem image is too large to preview.');
     try {
       menu.HEAPU8.set(data, address);
-      if (!menu._menu_preview(width, height, address, !isNew)) throw new Error('Could not preview the circle image.');
+      if (!menu._menu_preview(width, height, address, isNew ? 0 : 1)) {
+        throw new Error('Could not preview the emblem image.');
+      }
     } finally {
       menu._free(address);
     }
@@ -124,7 +137,7 @@ export function bindDesignMenu(scene, draw) {
     try {
       await operation(current);
     } catch (failure) {
-      if (current === session) error = failure.message || 'Could not change the artwork.';
+      if (current === session) error = failure.message || 'Could not update the scene.';
     } finally {
       pending = false;
       if (!panel.hidden) setStatus(error);
@@ -134,10 +147,16 @@ export function bindDesignMenu(scene, draw) {
     if (flags & changes.close) return close();
     if (flags & changes.live) transfer(flags & changes.live);
     if (flags & changes.pickBackground) inputs[0].click();
-    if (flags & changes.pickCircle) inputs[1].click();
+    if (flags & changes.pickEmblem) inputs[1].click();
     if (flags & changes.editCrop) perform(() => startCrop(draw.circleArtwork(), false), 'Opening crop…');
     if (flags & changes.removeBackground) perform(() => updateArtwork(0, null), 'Removing background…');
-    if (flags & changes.removeCircle) perform(() => updateArtwork(1, null), 'Removing circle image…');
+    if (flags & changes.resetEmblem) perform(() => updateArtwork(1, null), 'Restoring default emblem…');
+    if (flags & changes.resetPreset) {
+      perform(async () => {
+        await draw.resetToPreset();
+        sync();
+      }, 'Restoring preset…');
+    }
     if (flags & changes.cancelCrop) {
       endCrop();
       sync();
@@ -185,12 +204,12 @@ export function bindDesignMenu(scene, draw) {
     panel.hidden = false;
     keepPanelInView();
     toggle.setAttribute('aria-expanded', 'true');
-    canvas.focus({preventScroll: true});
+    canvas.focus({ preventScroll: true });
     try {
       if (!menu) {
         showStatus('Loading scene design…');
         const version = new URL(import.meta.url).search;
-        loadingMenu ??= import(`./design-ui.js${version}`).then(({default: createMenu}) => createMenu({
+        loadingMenu ??= import(`./design-ui.js${version}`).then(({ default: createMenu }) => createMenu({
           canvas,
           locateFile: file => new URL(`${file}${version}`, import.meta.url).href
         }));
@@ -204,12 +223,16 @@ export function bindDesignMenu(scene, draw) {
         initialized = true;
         settingsAddress = menu._menu_settings();
         settingsSize = menu._menu_settings_size();
+        const sceneSize = scene._qtie_design_settings_size();
+        if (settingsSize !== sceneSize) {
+          throw new Error('Scene design settings layout mismatch.');
+        }
       }
       if (!available) return;
       showStatus('');
       sync();
       setStatus(pending ? 'Updating artwork…' : '', pending);
-      menu._menu_focus(true);
+      menu._menu_focus(1);
       previousFrame = 0;
       animation = requestAnimationFrame(animate);
     } catch (error) {
@@ -262,24 +285,24 @@ export function bindDesignMenu(scene, draw) {
   });
   canvas.addEventListener('pointerdown', event => {
     if (!available || pointer || !event.isPrimary || event.button !== 0) return;
-    canvas.focus({preventScroll: true});
+    canvas.focus({ preventScroll: true });
     const rect = canvas.getBoundingClientRect();
     const x = event.clientX - rect.left, y = event.clientY - rect.top;
-    const drag = menu._menu_title_hit?.(x, y) ? {x, y, limits: panelLimits(rect)} : null;
-    pointer = {id: event.pointerId, drag};
-    canvas.setPointerCapture(pointer.id);
+    const drag = menu._menu_title_hit?.(x, y) ? { x, y, limits: panelLimits(rect) } : null;
+    pointer = { id: event.pointerId, drag };
+    try { canvas.setPointerCapture(pointer.id); } catch {}
     if (drag) {
       canvas.style.cursor = 'grabbing';
       menu._menu_mouse(-10000, -10000);
       return;
     }
     menu._menu_mouse(x, y);
-    menu._menu_button(true);
+    menu._menu_button(1);
     render(performance.now());
   });
   function release(event) {
     if (event.pointerId !== pointer?.id) return;
-    const {drag} = pointer;
+    const { drag } = pointer;
     pointer = null;
     if (!available) return;
     if (event.type === 'pointerup') {
@@ -289,8 +312,7 @@ export function bindDesignMenu(scene, draw) {
       menu._menu_mouse(-10000, -10000);
     }
     if (drag) return;
-    menu._menu_button(false);
-    // Keep ImGui file buttons inside the browser's user activation.
+    menu._menu_button(0);
     render(performance.now());
   }
   for (const type of ['pointerup', 'pointercancel', 'lostpointercapture']) canvas.addEventListener(type, release);
@@ -299,19 +321,20 @@ export function bindDesignMenu(scene, draw) {
     event.preventDefault();
     const unit = event.deltaMode === 1 ? 3 : event.deltaMode === 2 ? 1 : 100;
     menu._menu_wheel(-event.deltaY / unit);
-  }, {passive: false});
+  }, { passive: false });
   for (const type of ['keydown', 'keyup']) canvas.addEventListener(type, event => {
     if (!available) return;
     const key = keys.indexOf(event.key.length === 1 ? event.key.toLowerCase() : event.key);
     const down = type === 'keydown';
     if (key > 0) event.preventDefault();
-    menu._menu_key(key, down, event.shiftKey, event.ctrlKey, event.altKey, event.metaKey);
-    if (down && event.key.length === 1 && !(event.ctrlKey || event.metaKey || event.altKey))
+    menu._menu_key(key, down ? 1 : 0, event.shiftKey ? 1 : 0, event.ctrlKey ? 1 : 0, event.altKey ? 1 : 0, event.metaKey ? 1 : 0);
+    if (down && event.key.length === 1 && !(event.ctrlKey || event.metaKey || event.altKey)) {
       menu.ccall('menu_text', null, ['string'], [event.key]);
+    }
     if (key === 6 || key === 8) render(performance.now());
   });
-  canvas.addEventListener('blur', () => { if (available) menu._menu_focus(false); });
-  canvas.addEventListener('focus', () => { if (available) menu._menu_focus(true); });
+  canvas.addEventListener('blur', () => { if (available) menu._menu_focus(0); });
+  canvas.addEventListener('focus', () => { if (available) menu._menu_focus(1); });
   canvas.addEventListener('webglcontextlost', event => {
     event.preventDefault();
     available = false;

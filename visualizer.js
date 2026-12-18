@@ -1,119 +1,136 @@
-import { createSceneRenderer } from './draw.js';
-
-async function rendererModule(name, options) {
-  // Keep the renderer glue and its Wasm on the same release as this loader.
+async function loadWasmModule(name, options) {
   const version = new URL(import.meta.url).search;
-  const {default: createModule} = await import(`./${name}.js${version}`);
+  const { default: createModule } = await import(`./${name}.js${version}`);
   return createModule({
     ...options,
     locateFile: file => new URL(file + version, import.meta.url).href
   });
 }
 
-function loadSettings(module, bytes) {
-  const address = module._scene_buffer(bytes.length);
-  if (!address) throw new Error('Invalid scene size.');
-  module.HEAPU8.set(bytes, address);
-}
-
-async function artwork(name) {
+async function decodeImageToCanvas(url) {
   const image = new Image();
-  image.src = new URL('./assets/' + name, import.meta.url).href;
+  image.decoding = 'async';
+  image.src = url;
   await image.decode();
-  return image;
+  const canvas = document.createElement('canvas');
+  canvas.width = image.naturalWidth;
+  canvas.height = image.naturalHeight;
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  ctx.drawImage(image, 0, 0);
+  return canvas;
 }
 
-async function stockScene(canvas, bytes) {
-  const [module, background, center] = await Promise.all([
-    rendererModule('scene'), artwork('background.webp'), artwork('center.webp')
-  ]);
-  loadSettings(module, bytes);
-  if (!module._scene_load()) throw new Error('The bundled scene could not be opened.');
-  return {module, draw: createSceneRenderer(canvas, module, background, center), circle: true};
-}
-
-async function desktopScene(canvas, bytes) {
-  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  let offset = 4;
-  function take(size) {
-    if (size > bytes.length - offset) throw new Error('Incomplete desktop scene bundle.');
-    const part = bytes.subarray(offset, offset + size);
-    offset += size;
-    return part;
+function uploadCanvasRgba(module, canvas, setter) {
+  const { width, height } = canvas;
+  if (!width || !height) throw new Error('Image has zero dimensions.');
+  const { data } = canvas.getContext('2d', { willReadFrequently: true }).getImageData(0, 0, width, height);
+  const ptr = module._qtie_rgba_buffer(data.byteLength);
+  if (!ptr) throw new Error('Could not allocate image transfer buffer.');
+  module.HEAPU8.set(data, ptr);
+  if (!setter(width, height)) {
+    throw new Error(module.ccall('qtie_last_error', 'string', [], []) || 'Could not upload artwork.');
   }
-  function number() {
-    const start = offset;
-    take(4);
-    return view.getUint32(start, true);
-  }
-  const size = number(), count = number();
-  const module = await rendererModule('desktop', {canvas});
-  loadSettings(module, take(size));
-  for (let i = 0; i < count; i++) module.FS.writeFile('art' + i, take(number()));
-  if (offset !== bytes.length) throw new Error('Unexpected trailing scene data.');
-  function open() {
-    if (!module._desktop_open()) throw new Error(module.ccall('desktop_error', 'string', [], []));
-  }
-  open();
-  let available = true;
-  canvas.addEventListener('webglcontextlost', event => { event.preventDefault(); available = false; });
-  canvas.addEventListener('webglcontextrestored', () => {
-    module._desktop_close();
-    open();
-    available = true;
-  });
-  const artworkPaths = ['', ''];
-  let artworkVersion = 0;
-  const draw = {
-    circleArtwork() {
-      if (!available) throw new Error('The scene is restoring its graphics. Try again.');
-      const address = module._desktop_crop_preview();
-      if (!address) throw new Error(module.ccall('desktop_error', 'string', [], []) || 'Could not open the circle image.');
-      try {
-        const width = module._desktop_crop_width(), height = module._desktop_crop_height();
-        const pixels = new Uint8ClampedArray(module.HEAPU8.subarray(address, address + width * height * 4));
-        return new ImageData(pixels, width, height);
-      } finally {
-        module._desktop_crop_release();
-      }
-    },
-    async setArtwork(slot, image) {
-      const path = image ? '/web-artwork-' + ++artworkVersion + '.png' : '';
-      if (path) {
-        const blob = await new Promise(resolve => image.toBlob(resolve, 'image/png'));
-        if (!blob) throw new Error('Could not prepare the image.');
-        module.FS.writeFile(path, new Uint8Array(await blob.arrayBuffer()));
-      }
-      if (!available || !module.ccall('desktop_artwork', 'number', ['number', 'string'], [slot, path])) {
-        if (path) module.FS.unlink(path);
-        throw new Error(available
-          ? module.ccall('desktop_error', 'string', [], [])
-          : 'The scene is restoring its graphics. Try again.');
-      }
-      if (artworkPaths[slot]) module.FS.unlink(artworkPaths[slot]);
-      artworkPaths[slot] = path;
-    },
-    reset() { module._scene_reset(); },
-    frame(seconds, dt, playing) {
-      if (!available) return;
-      const w = canvas.clientWidth, h = canvas.clientHeight;
-      if (!w || !h) return;
-      const scale = Math.min(devicePixelRatio || 1, 2);
-      const width = Math.round(w * scale), height = Math.round(h * scale);
-      if (canvas.width !== width) canvas.width = width;
-      if (canvas.height !== height) canvas.height = height;
-      module._desktop_frame(w, h, width / w, height / h, seconds, dt, playing);
-    }
-  };
-  return {module, draw, circle: false};
 }
 
 export async function loadVisualizer(canvas) {
-  const response = await fetch(new URL('./assets/site.scene', import.meta.url), {cache: 'no-cache'});
-  if (!response.ok) throw new Error('Could not load the scene.');
-  const bytes = new Uint8Array(await response.arrayBuffer());
-  const magic = String.fromCharCode(...bytes.subarray(0, 4));
-  if (magic === 'CQS1') return stockScene(canvas, bytes);
-  if (magic === 'CQP1') return desktopScene(canvas, bytes);
-  throw new Error('Unrecognized scene format.');
+  const presetResp = await fetch(new URL('./assets/preset.json', import.meta.url), { cache: 'no-cache' });
+  if (!presetResp.ok) throw new Error('Could not load the visualizer preset.');
+  const presetText = await presetResp.text();
+  const preset = JSON.parse(presetText);
+  const assets = preset.webAssets || {};
+
+  const [module, initialBg, initialEmblem] = await Promise.all([
+    loadWasmModule('qtie', { canvas }),
+    assets.background ? decodeImageToCanvas(new URL('./assets/' + assets.background, import.meta.url).href) : null,
+    assets.emblem ? decodeImageToCanvas(new URL('./assets/' + assets.emblem, import.meta.url).href) : null
+  ]);
+
+  const initSize = () => {
+    const scale = Math.min(window.devicePixelRatio || 1, 2);
+    const w = Math.max(1, Math.round((canvas.clientWidth || 960) * scale));
+    const h = Math.max(1, Math.round((canvas.clientHeight || 540) * scale));
+    if (canvas.width !== w) canvas.width = w;
+    if (canvas.height !== h) canvas.height = h;
+    return [w, h];
+  };
+
+  const [initW, initH] = initSize();
+  if (!module.ccall('qtie_init', 'number', ['string', 'number', 'number'], ['#scene', initW, initH])) {
+    throw new Error(module.ccall('qtie_last_error', 'string', [], []) || 'WebGL 2 visualizer failed to initialize.');
+  }
+  if (!module.ccall('qtie_load_preset', 'number', ['string'], [presetText])) {
+    throw new Error(module.ccall('qtie_last_error', 'string', [], []) || 'Could not apply visualizer preset.');
+  }
+
+  let bgCustom = false;
+  let emblemCustom = false;
+  const applyInitialArtwork = (forceAll = true) => {
+    if (forceAll || bgCustom) {
+      if (initialBg) uploadCanvasRgba(module, initialBg, (w, h) => module._qtie_set_bg_rgba(w, h));
+      else module._qtie_clear_bg();
+      bgCustom = false;
+    }
+    if (forceAll || emblemCustom) {
+      if (initialEmblem) uploadCanvasRgba(module, initialEmblem, (w, h) => module._qtie_set_emblem_rgba(w, h));
+      else module._qtie_reset_emblem();
+      emblemCustom = false;
+    }
+  };
+  applyInitialArtwork(true);
+
+  let available = true;
+  canvas.addEventListener('webglcontextlost', event => {
+    event.preventDefault();
+    available = false;
+    module._qtie_context_lost();
+  });
+  canvas.addEventListener('webglcontextrestored', () => {
+    const [w, h] = initSize();
+    available = Boolean(module.ccall('qtie_context_restored', 'number', ['string', 'number', 'number'], ['#scene', w, h]));
+  });
+
+  const draw = {
+    emblemDiameterVmin() {
+      return module._qtie_emblem_radius_ndc() * 100;
+    },
+    circleArtwork() {
+      if (!available) throw new Error('The visualizer is restoring its graphics. Try again.');
+      const ptr = module._qtie_emblem_pixels();
+      const width = module._qtie_emblem_width();
+      const height = module._qtie_emblem_height();
+      if (!ptr || !width || !height) throw new Error('No emblem artwork is loaded.');
+      const pixels = new Uint8ClampedArray(module.HEAPU8.subarray(ptr, ptr + width * height * 4));
+      return new ImageData(pixels, width, height);
+    },
+    async setArtwork(slot, imageCanvas) {
+      if (!available) throw new Error('The visualizer is restoring its graphics. Try again.');
+      if (slot === 0) {
+        if (!imageCanvas) module._qtie_clear_bg();
+        else uploadCanvasRgba(module, imageCanvas, (w, h) => module._qtie_set_bg_rgba(w, h));
+        bgCustom = true;
+      } else {
+        if (!imageCanvas) module._qtie_reset_emblem();
+        else uploadCanvasRgba(module, imageCanvas, (w, h) => module._qtie_set_emblem_rgba(w, h));
+        emblemCustom = true;
+      }
+    },
+    async resetToPreset() {
+      if (!available) throw new Error('The visualizer is restoring its graphics. Try again.');
+      module._qtie_reset_to_preset();
+      applyInitialArtwork(false);
+    },
+    frame(dt, currentSec, durationSec, hasDuration, playing) {
+      if (!available) return;
+      const cw = canvas.clientWidth, ch = canvas.clientHeight;
+      if (!cw || !ch) return;
+      const scale = Math.min(window.devicePixelRatio || 1, 2);
+      const width = Math.round(cw * scale);
+      const height = Math.round(ch * scale);
+      if (canvas.width !== width) canvas.width = width;
+      if (canvas.height !== height) canvas.height = height;
+      module._qtie_frame(width, height, dt, currentSec, durationSec, hasDuration ? 1 : 0, playing ? 1 : 0);
+    }
+  };
+
+  return { module, draw, circle: true };
 }

@@ -64,9 +64,9 @@ button:disabled { cursor: default; opacity: .5 }
 :focus-visible { outline: 2px solid #fff; outline-offset: 2px }
 button svg, .volume svg { width: 1.05rem; height: 1.05rem; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linejoin: round; stroke-linecap: round }
 #circle-play {
-  /* Resting disc in ribbon_bass.ini: 40% of the renderer's inset drawing area. */
+  /* Resting emblem disc in Halo Pulse: diameter = baseRadius * 1.72 * min(viewport). */
   position: fixed; left: 50%; top: 50%; transform: translate(-50%, -50%);
-  width: min(calc(40vw - 16px), calc(40dvh - 14.4px)); aspect-ratio: 1;
+  width: min(calc(var(--emblem-diameter, 36.12) * 1vw), calc(var(--emblem-diameter, 36.12) * 1dvh)); aspect-ratio: 1;
   border-radius: 50%; padding: 0; border: 0; background: transparent;
 }
 #circle-play:disabled { pointer-events: none }
@@ -168,8 +168,8 @@ button svg, .volume svg { width: 1.05rem; height: 1.05rem; fill: none; stroke: c
   position: fixed; z-index: 1;
   right: max(.75rem, env(safe-area-inset-right));
   bottom: max(var(--design-bottom), env(safe-area-inset-bottom));
-  width: min(22rem, calc(100vw - 1.5rem));
-  height: min(24rem, calc(100dvh - var(--design-bottom) - max(.75rem, env(safe-area-inset-top))));
+  width: min(22.5rem, calc(100vw - 1.5rem));
+  height: min(26.5rem, calc(100dvh - var(--design-bottom) - max(.75rem, env(safe-area-inset-top))));
   border-radius: .625rem; box-shadow: 0 12px 32px #08061066; pointer-events: auto;
 }
 #design-canvas { border-radius: inherit; touch-action: none }

@@ -1,8 +1,6 @@
-// Run once on a freshly decoded file, before sharing it with playback and CQT.
+// Run once on a freshly decoded file, before sharing it with playback and Qtie DSP.
 export async function preparePlaybackBuffer(decoded) {
   if (decoded.numberOfChannels === 1) {
-    // The desktop FFmpeg decoder maps mono to stereo with equal-power panning.
-    // Web Audio duplicates mono at unity gain, so apply the decoder gain here.
     const mono = decoded.getChannelData(0);
     for (let i = 0; i < mono.length; ++i) mono[i] *= Math.SQRT1_2;
     return decoded;
@@ -16,7 +14,7 @@ export async function preparePlaybackBuffer(decoded) {
   return offline.startRendering();
 }
 
-// Keep only the recent stereo samples needed by live analysis.
+// Keep recent stereo samples needed for synchronized live tab-audio analysis.
 class LiveAudioBuffer {
   constructor(sampleRate, capacity) {
     this.sampleRate = sampleRate;
@@ -45,93 +43,193 @@ class LiveAudioBuffer {
     this.availableFrom = Math.max(this.availableFrom, this.length - capacity);
   }
 
-  copyFromChannel(destination, channel, start) {
-    const samples = this.channels[channel];
-    const index = start % samples.length;
-    const count = Math.min(destination.length, this.length - start);
-    const first = Math.min(count, samples.length - index);
-    destination.set(samples.subarray(index, index + first));
-    if (first < count) destination.set(samples.subarray(0, count - first), first);
+  readFrame(frameIndex, out, outOffset) {
+    if (frameIndex < this.availableFrom || frameIndex >= this.length) {
+      out[outOffset] = 0;
+      out[outOffset + 1] = 0;
+      return;
+    }
+    const idx = frameIndex % this.channels[0].length;
+    out[outOffset] = this.channels[0][idx];
+    out[outOffset + 1] = this.channels[1][idx];
   }
 }
 
-// CQT and its kernels live in Wasm. Supply an analysis window from either input.
+const LINEAR_BASS_LAG_SEC = 0.085;
+const LINEAR_BASS_HISTORY_SEC = 0.500;
+const CQT_PRIME_SEC = 0.250;
+const MAX_STREAM_FRAMES = 8192;
+
+// Streams decoded file PCM or live tab PCM into Qtie's Wasm AudioAnalyzer & LinearBassAnalyzer.
 export class AudioAnalysis {
   constructor(module) {
     this.module = module;
-    this.setBuffer(null);
+    this.buffer = null;
+    this.liveBuffer = null;
+    this.cursorFrame = null;
+    this.liveCursor = null;
+    this.channelL = null;
+    this.channelR = null;
   }
 
   setBuffer(buffer) {
+    this.liveBuffer = null;
     this.buffer = buffer;
-    if (buffer) this.prepare(buffer.sampleRate, buffer.numberOfChannels);
-    else this.silence();
+    this.cursorFrame = null;
+    this.liveCursor = null;
+    if (buffer) {
+      this.channelL = buffer.getChannelData(0);
+      this.channelR = buffer.numberOfChannels > 1 ? buffer.getChannelData(1) : this.channelL;
+      this.module._qtie_set_sample_rate(buffer.sampleRate);
+      this.module._qtie_set_live_capture(0);
+    } else {
+      this.channelL = this.channelR = null;
+    }
+    this.module._qtie_reset_audio();
   }
 
   setLiveInput(sampleRate) {
-    this.prepare(sampleRate, 2);
-    this.livePlayhead = 0;
-    // Retain enough history for the playback delay and the audio output buffer.
-    this.buffer = new LiveAudioBuffer(sampleRate, this.frames + Math.ceil(sampleRate / 2));
-    return this.buffer;
+    this.buffer = null;
+    this.channelL = this.channelR = null;
+    this.cursorFrame = null;
+    this.liveCursor = null;
+    this.module._qtie_set_sample_rate(sampleRate);
+    this.module._qtie_set_live_capture(1);
+    this.module._qtie_reset_audio();
+    this.liveBuffer = new LiveAudioBuffer(sampleRate, Math.ceil(sampleRate * 1.5));
+    return this.liveBuffer;
   }
 
-  prepare(sampleRate, channels) {
-    this.hop = Math.max(1, Math.floor(sampleRate / 30));
-    this.lastTick = -1;
-    this.frames = this.module._analysis_prepare(sampleRate);
-    if (!this.frames) throw new Error("Unsupported audio sample rate.");
-    this.anchor = this.module._analysis_anchor();
-    this.pointer = this.module._analysis_pcm();
-    this.leftWindow = new Float32Array(this.frames);
-    this.rightWindow = channels > 1 ? new Float32Array(this.frames) : this.leftWindow;
+  recommendedLookaheadSec() {
+    return this.module._qtie_recommended_lookahead_sec();
   }
 
-  silence() {
-    this.lastTick = -1;
-    this.module._analysis_silence();
+  reset() {
+    this.cursorFrame = null;
+    this.liveCursor = null;
+    this.module._qtie_reset_audio();
   }
 
-  sampleLive(contextTime) {
-    const { firstFrame, length, sampleRate } = this.buffer;
-    if (firstFrame === null) return 0;
-    const frame = Math.floor(contextTime * sampleRate) - firstFrame;
-    this.livePlayhead = Math.max(this.livePlayhead, Math.min(frame, length - (this.frames - this.anchor)));
-    const seconds = this.livePlayhead / sampleRate;
-    this.sample(seconds);
-    return seconds;
-  }
+  #pushFileStereo(startFrame, count, looping) {
+    if (count <= 0 || !this.buffer) return;
+    const len = this.buffer.length;
+    const left = this.channelL;
+    const right = this.channelR;
+    const ptr = this.module._qtie_pcm_stereo_ptr(count);
+    const dst = this.module.HEAPF32;
+    const base = ptr >> 2;
 
-  sample(seconds) {
-    if (!this.buffer || !Number.isFinite(seconds)) return;
-    const { buffer, module, frames, anchor } = this;
-    // Both the player and the offline renderer measure 30 CQT frames/second.
-    const playhead = Math.min(buffer.length, Math.max(0, Math.round(seconds * buffer.sampleRate)));
-    const tick = Math.floor(playhead / this.hop);
-    if (tick === this.lastTick) return;
-    this.lastTick = tick;
-    const position = tick * this.hop;
-    const start = position - anchor;
-    const first = Math.min(frames, Math.max(0, (buffer.availableFrom ?? 0) - start));
-    const end = Math.max(first, Math.min(frames, buffer.length - start));
-    // Refresh the heap view because the renderer can grow Wasm memory.
-    const offset = this.pointer / Float32Array.BYTES_PER_ELEMENT;
-    const pcm = module.HEAPF32.subarray(offset, offset + frames * 2);
-    pcm.fill(0, 0, first * 2);
-    pcm.fill(0, end * 2);
-    // Getting a full channel during playback can copy the entire track on the
-    // render thread. Copy only the samples needed for this analysis window.
-    if (end > first) {
-      const sourceStart = start + first;
-      const { leftWindow, rightWindow } = this;
-      buffer.copyFromChannel(leftWindow, 0, sourceStart);
-      if (buffer.numberOfChannels > 1) buffer.copyFromChannel(rightWindow, 1, sourceStart);
-      for (let i = first; i < end; ++i) {
-        pcm[i * 2] = leftWindow[i - first];
-        pcm[i * 2 + 1] = rightWindow[i - first];
+    for (let i = 0; i < count; ++i) {
+      let idx = startFrame + i;
+      if (looping && len > 0) {
+        idx = ((idx % len) + len) % len;
+        dst[base + i * 2] = left[idx];
+        dst[base + i * 2 + 1] = right[idx];
+      } else if (idx >= 0 && idx < len) {
+        dst[base + i * 2] = left[idx];
+        dst[base + i * 2 + 1] = right[idx];
+      } else {
+        dst[base + i * 2] = 0;
+        dst[base + i * 2 + 1] = 0;
       }
     }
-    module._analysis_update(anchor);
-    module._desktop_sample?.(position);
+    this.module._qtie_push_stereo(count);
+  }
+
+  #pushFileLinearBass(startFrame, count, looping, reset) {
+    if (count <= 0 || !this.buffer) return;
+    const len = this.buffer.length;
+    const left = this.channelL;
+    const right = this.channelR;
+    const ptr = this.module._qtie_linear_bass_ptr(count);
+    const dst = this.module.HEAPF32;
+    const base = ptr >> 2;
+
+    for (let i = 0; i < count; ++i) {
+      let idx = startFrame + i;
+      if (looping && len > 0) {
+        idx = ((idx % len) + len) % len;
+        dst[base + i] = 0.5 * (left[idx] + right[idx]);
+      } else if (idx >= 0 && idx < len) {
+        dst[base + i] = 0.5 * (left[idx] + right[idx]);
+      } else {
+        dst[base + i] = 0;
+      }
+    }
+    this.module._qtie_set_linear_bass(count, reset ? 1 : 0);
+  }
+
+  sample(seconds, looping = false) {
+    if (!this.buffer || !Number.isFinite(seconds)) return;
+    const sr = this.buffer.sampleRate;
+    const len = this.buffer.length;
+    const playhead = Math.min(len, Math.max(0, Math.floor(seconds * sr)));
+    const lookaheadFrames = Math.round(this.module._qtie_recommended_lookahead_sec() * sr);
+    const needBass = Boolean(this.module._qtie_needs_linear_bass());
+    const bassLeadFrames = Math.round(LINEAR_BASS_LAG_SEC * sr);
+    const maxStep = Math.round(0.15 * sr);
+
+    let delta = 0;
+    let jumped = this.cursorFrame === null;
+    if (!jumped) {
+      delta = playhead - this.cursorFrame;
+      if (delta < 0) {
+        if (looping && len > 0 && (len - this.cursorFrame + playhead) <= maxStep) {
+          delta = len - this.cursorFrame + playhead;
+        } else {
+          jumped = true;
+        }
+      } else if (delta > maxStep) {
+        jumped = true;
+      }
+    }
+
+    if (jumped) {
+      this.module._qtie_reset_audio();
+      const primeFrames = Math.min(Math.round(CQT_PRIME_SEC * sr), 16384);
+      this.#pushFileStereo(playhead + lookaheadFrames - primeFrames, primeFrames, looping);
+      if (needBass) {
+        const bassHist = Math.round(LINEAR_BASS_HISTORY_SEC * sr);
+        this.#pushFileLinearBass(playhead + bassLeadFrames - bassHist, bassHist, looping, true);
+      }
+      this.cursorFrame = playhead;
+      return;
+    }
+
+    if (delta === 0) return;
+
+    const step = Math.min(delta, MAX_STREAM_FRAMES);
+    const startCursor = this.cursorFrame;
+    this.#pushFileStereo(startCursor + lookaheadFrames, step, looping);
+    if (needBass) {
+      this.#pushFileLinearBass(startCursor + bassLeadFrames, step, looping, false);
+    }
+    this.cursorFrame = playhead;
+  }
+
+  sampleLive(contextTime, monitorDelay) {
+    const live = this.liveBuffer;
+    if (!live || live.firstFrame === null) return 0;
+    const sr = live.sampleRate;
+    const lookaheadFrames = Math.round(this.module._qtie_recommended_lookahead_sec() * sr);
+    const heardFrame = Math.floor((contextTime - monitorDelay) * sr) - live.firstFrame;
+    const targetFrame = Math.min(live.length, Math.max(live.availableFrom, heardFrame + lookaheadFrames));
+
+    if (this.liveCursor === null || targetFrame < this.liveCursor || (targetFrame - this.liveCursor) > MAX_STREAM_FRAMES) {
+      this.liveCursor = Math.max(live.availableFrom, targetFrame - Math.min(2048, targetFrame - live.availableFrom));
+    }
+
+    const count = targetFrame - this.liveCursor;
+    if (count > 0) {
+      const ptr = this.module._qtie_pcm_stereo_ptr(count);
+      const dst = this.module.HEAPF32;
+      const base = ptr >> 2;
+      for (let i = 0; i < count; ++i) {
+        live.readFrame(this.liveCursor + i, dst, base + i * 2);
+      }
+      this.module._qtie_push_stereo(count);
+      this.liveCursor = targetFrame;
+    }
+    return Math.max(0, heardFrame / sr);
   }
 }

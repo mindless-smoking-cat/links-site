@@ -1,6 +1,6 @@
-import { AudioAnalysis, preparePlaybackBuffer } from './analysis.js';
-import { loadVisualizer } from './visualizer.js?v=3';
-import { bindDesignMenu } from './design.js?v=3';
+import { AudioAnalysis, preparePlaybackBuffer } from './analysis.js?v=5';
+import { loadVisualizer } from './visualizer.js?v=5';
+import { bindDesignMenu } from './design.js?v=5';
 
 const byId = id => document.getElementById(id);
 const canvas = byId('scene');
@@ -35,17 +35,19 @@ function clock(seconds) {
 }
 
 async function initialize() {
-  const {module, draw, circle} = await loadVisualizer(canvas);
+  const { module, draw, circle } = await loadVisualizer(canvas);
   bindDesignMenu(module, draw);
   circlePlay.hidden = !circle;
-  if (!circle) canvas.setAttribute('aria-label', 'Live audio visualizer');
+  if (circle) {
+    circlePlay.style.setProperty('--emblem-diameter', draw.emblemDiameterVmin().toFixed(2));
+  }
+
   const analysis = new AudioAnalysis(module);
   let context, outputGain, buffer, source;
   let tabAudio, tabRequestPending = false, tabWorkletLoaded = false;
   let looping = false;
   let loadVersion = 0, transportVersion = 0;
   let offset = 0, startedAt = 0, previousFrame = 0;
-  let releaseStart = null;
   let seekPointer = null;
   let previewSeconds = null;
 
@@ -72,8 +74,8 @@ async function initialize() {
       else outputGain.gain.setValueAtTime(gain, context.currentTime);
     }
   });
-  function position(now = context.currentTime) {
-    if (!source) return offset;
+  function position(now = context?.currentTime ?? 0) {
+    if (!source || !buffer) return offset;
     const seconds = offset + Math.max(0, now - startedAt);
     return source.loop ? seconds % buffer.duration : Math.min(buffer.duration, seconds);
   }
@@ -102,26 +104,35 @@ async function initialize() {
     seek.max = buffer?.duration || 1;
     if (seekPointer === null) timeline(offset);
   }
+
   function render(now) {
-    const dt = previousFrame ? (now - previousFrame) / 1000 : 1 / 30;
-    let sceneSeconds = 0;
-    if (tabAudio) {
-      sceneSeconds = analysis.sampleLive(context.currentTime - tabAudio.monitorDelay);
-    } else if (source) {
-      sceneSeconds = position();
-      analysis.sample(sceneSeconds);
-      if (seekPointer === null) timeline(sceneSeconds);
-    } else if (releaseStart !== null) {
-      // Run the preset's release envelopes against silence while the transport
-      // stays paused. Two seconds covers the ribbon's decay and transient effects.
-      const elapsed = Math.max(0, (now - releaseStart) / 1000);
-      if (elapsed < 2) sceneSeconds = offset + elapsed;
-      else releaseStart = null;
-    }
-    draw.frame(sceneSeconds, dt, Boolean(source || tabAudio));
+    const dt = previousFrame ? Math.min(0.05, Math.max(0.0001, (now - previousFrame) / 1000)) : 1 / 60;
     previousFrame = now;
+
+    let currentSec = 0;
+    let durationSec = 0;
+    let hasDuration = false;
+    const playing = Boolean(source || tabAudio);
+
+    if (tabAudio) {
+      currentSec = analysis.sampleLive(context.currentTime, tabAudio.monitorDelay);
+    } else if (source && buffer) {
+      currentSec = position();
+      durationSec = buffer.duration;
+      hasDuration = durationSec > 0.05;
+      analysis.sample(currentSec, looping);
+      if (seekPointer === null) timeline(currentSec);
+      else currentSec = previewSeconds ?? currentSec;
+    } else if (buffer) {
+      currentSec = previewSeconds ?? offset;
+      durationSec = buffer.duration;
+      hasDuration = durationSec > 0.05;
+    }
+
+    draw.frame(dt, currentSec, durationSec, hasDuration, playing);
     requestAnimationFrame(render);
   }
+
   function stopSource() {
     transportVersion++;
     if (source) {
@@ -143,7 +154,6 @@ async function initialize() {
     receiver.onprocessorerror = null;
     receiver.port.close();
     analysis.setBuffer(buffer);
-    draw.reset();
     setTrackLabel(trackLabel, trackError);
     controls();
   }
@@ -178,7 +188,6 @@ async function initialize() {
       stream = await navigator.mediaDevices.getDisplayMedia(options);
       const videoTrack = stream.getVideoTracks()[0];
       const surface = videoTrack?.getSettings().displaySurface;
-      // The picker requires video. Release it immediately after checking the source.
       videoTrack?.stop();
       if (surface !== 'browser') {
         tabAudioStatus.textContent = 'Select a browser tab and enable Share tab audio.';
@@ -206,10 +215,8 @@ async function initialize() {
       input.connect(receiver);
       liveBuffer = analysis.setLiveInput(ctx.sampleRate);
       receiver.port.onmessage = ({ data: { firstFrame, samples } }) => liveBuffer.append(firstFrame, samples);
-      // Let the original analysis window fill before playing the captured
-      // samples. A small margin covers worklet messages and display frames.
-      const monitorDelay = (analysis.frames - analysis.anchor) / ctx.sampleRate + 0.025;
-      delay = ctx.createDelay(monitorDelay);
+      const monitorDelay = Math.min(0.25, Math.max(0.04, analysis.recommendedLookaheadSec() + 0.025));
+      delay = ctx.createDelay(Math.max(0.3, monitorDelay));
       delay.delayTime.value = monitorDelay;
       input.connect(delay).connect(ctx.destination);
       receiver.onprocessorerror = () => {
@@ -219,8 +226,7 @@ async function initialize() {
       };
       audioTrack.addEventListener('ended', stopTabAudio, { once: true });
       stopSource();
-      seekPointer = previewSeconds = releaseStart = null;
-      draw.reset();
+      seekPointer = previewSeconds = null;
       tabAudio = {
         audioTrack, input, receiver, delay, monitorDelay,
         trackLabel: track.textContent, trackError: track.classList.contains('error')
@@ -236,7 +242,7 @@ async function initialize() {
         delay?.disconnect();
         input?.disconnect();
         receiver?.port.close();
-        stream?.getTracks().forEach(track => track.stop());
+        stream?.getTracks().forEach(t => t.stop());
         if (liveBuffer) analysis.setBuffer(buffer);
       }
       tabRequestPending = false;
@@ -247,7 +253,7 @@ async function initialize() {
   function startSource() {
     if (offset >= buffer.duration) {
       offset = 0;
-      draw.reset();
+      analysis.reset();
     }
     source = context.createBufferSource();
     source.buffer = buffer;
@@ -255,17 +261,16 @@ async function initialize() {
     source.connect(outputGain);
     startedAt = context.currentTime;
     source.start(startedAt, offset);
-    releaseStart = null;
     source.onended = () => {
       source.disconnect();
       source = null;
       offset = buffer.duration;
-      analysis.silence();
-      draw.reset();
+      analysis.reset();
       controls();
     };
     controls();
   }
+
   async function loadTrack(file) {
     const name = file ? file.name : defaultTrack;
     const version = ++loadVersion;
@@ -273,9 +278,7 @@ async function initialize() {
     stopSource();
     buffer = null;
     offset = 0;
-    releaseStart = null;
     analysis.setBuffer(null);
-    draw.reset();
     play.disabled = true;
     controls();
     setTrackLabel('Opening ' + name + '…');
@@ -301,6 +304,7 @@ async function initialize() {
       }
     }
   }
+
   choose.addEventListener('click', () => picker.click());
   picker.addEventListener('change', () => {
     const file = picker.files[0];
@@ -315,12 +319,12 @@ async function initialize() {
     else startTabAudio();
   });
   window.addEventListener('pagehide', stopTabAudio);
+
   async function startPlayback() {
     if (tabAudio || tabRequestPending) return;
     const loading = buffer ? undefined : loadTrack();
     const version = ++transportVersion;
     try {
-      // Treat songs as media on iOS and iPadOS so Silent Mode doesn't mute them.
       if (navigator.audioSession) navigator.audioSession.type = 'playback';
       await Promise.all([audioContext().resume(), loading]);
       if (transportVersion === version && buffer) startSource();
@@ -334,15 +338,12 @@ async function initialize() {
   play.addEventListener('click', () => {
     if (!source) return startPlayback();
     stopSource();
-    analysis.silence();
-    releaseStart = performance.now();
     controls();
   });
   loop.addEventListener('click', () => {
     looping = !looping;
     loop.setAttribute('aria-pressed', String(looping));
     if (source) {
-      // Rebase the playhead before switching out of the current loop cycle.
       const now = context.currentTime;
       offset = position(now);
       startedAt = now;
@@ -354,9 +355,7 @@ async function initialize() {
     const resume = Boolean(source);
     stopSource();
     offset = seconds;
-    releaseStart = null;
-    analysis.silence();
-    draw.reset();
+    analysis.reset();
     if (resume && offset < buffer.duration) startSource();
     else controls();
   }
@@ -385,6 +384,7 @@ async function initialize() {
     if (event.pointerId === seekPointer) cancelPreview();
   });
   window.addEventListener('blur', cancelPreview);
+
   tabAudioButton.hidden = !navigator.mediaDevices?.getDisplayMedia || !window.AudioWorkletNode
     || !navigator.mediaDevices.getSupportedConstraints().suppressLocalAudioPlayback;
   play.disabled = loop.disabled = volume.disabled = false;
@@ -392,6 +392,7 @@ async function initialize() {
   controls();
   requestAnimationFrame(render);
 }
+
 initialize().catch(error => {
   console.error(error);
   const message = byId('scene-error');
