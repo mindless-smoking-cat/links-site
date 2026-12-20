@@ -1,6 +1,6 @@
 // Shared with QtieWebDesign::Change in native/web/web_design_settings.h.
 const changes = {
-  live: 0x3f,
+  live: 0xbf,
   crop: 1 << 6,
   pickBackground: 1 << 8,
   removeBackground: 1 << 9,
@@ -187,6 +187,11 @@ export function bindDesignMenu(scene, draw) {
     const width = Math.round(w * scale), height = Math.round(h * scale);
     if (canvas.width !== width) canvas.width = width;
     if (canvas.height !== height) canvas.height = height;
+    // Keep live adaptive calibration status readout current without clobbering active sliders.
+    if (settingsSize >= 12) {
+      sceneAddress = scene._qtie_design_settings();
+      menu.HEAPU8.set(scene.HEAPU8.subarray(sceneAddress + 8, sceneAddress + 12), settingsAddress + 8);
+    }
     const flags = menu._menu_frame(w, h, width / w, height / h, dt);
     canvas.style.cursor = pointer?.drag || menu._menu_pan_cursor?.() ? (pointer ? 'grabbing' : 'grab') : '';
     handle(flags);

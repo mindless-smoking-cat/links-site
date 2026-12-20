@@ -1,6 +1,6 @@
-import { AudioAnalysis, preparePlaybackBuffer } from './analysis.js?v=5';
-import { loadVisualizer } from './visualizer.js?v=5';
-import { bindDesignMenu } from './design.js?v=5';
+import { AudioAnalysis, preparePlaybackBuffer } from './analysis.js?v=6';
+import { loadVisualizer } from './visualizer.js?v=6';
+import { bindDesignMenu } from './design.js?v=6';
 
 const byId = id => document.getElementById(id);
 const canvas = byId('scene');
@@ -117,6 +117,7 @@ async function initialize() {
     if (tabAudio) {
       currentSec = analysis.sampleLive(context.currentTime, tabAudio.monitorDelay);
     } else if (source && buffer) {
+      analysis.pumpTrackScan(5);
       currentSec = position();
       durationSec = buffer.duration;
       hasDuration = durationSec > 0.05;
@@ -124,6 +125,7 @@ async function initialize() {
       if (seekPointer === null) timeline(currentSec);
       else currentSec = previewSeconds ?? currentSec;
     } else if (buffer) {
+      analysis.pumpTrackScan(8);
       currentSec = previewSeconds ?? offset;
       durationSec = buffer.duration;
       hasDuration = durationSec > 0.05;

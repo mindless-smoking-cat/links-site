@@ -60,7 +60,8 @@ const LINEAR_BASS_HISTORY_SEC = 0.500;
 const CQT_PRIME_SEC = 0.250;
 const MAX_STREAM_FRAMES = 8192;
 
-// Streams decoded file PCM or live tab PCM into Qtie's Wasm AudioAnalyzer & LinearBassAnalyzer.
+// Streams decoded file PCM or live tab PCM into Qtie's Wasm AudioAnalyzer,
+// LinearBassAnalyzer, PulseAnalyzer, and incremental track calibration scanner.
 export class AudioAnalysis {
   constructor(module) {
     this.module = module;
@@ -70,6 +71,9 @@ export class AudioAnalysis {
     this.liveCursor = null;
     this.channelL = null;
     this.channelR = null;
+    this.lastNeedBass = false;
+    this.trackRevision = 0;
+    this.scanning = false;
   }
 
   setBuffer(buffer) {
@@ -77,9 +81,13 @@ export class AudioAnalysis {
     this.buffer = buffer;
     this.cursorFrame = null;
     this.liveCursor = null;
+    this.lastNeedBass = false;
+    this.scanning = false;
+    this.module._qtie_clear_track_calibration();
     if (buffer) {
       this.channelL = buffer.getChannelData(0);
       this.channelR = buffer.numberOfChannels > 1 ? buffer.getChannelData(1) : this.channelL;
+      this.trackRevision = (this.trackRevision + 1) >>> 0 || 1;
       this.module._qtie_set_sample_rate(buffer.sampleRate);
       this.module._qtie_set_live_capture(0);
     } else {
@@ -93,6 +101,8 @@ export class AudioAnalysis {
     this.channelL = this.channelR = null;
     this.cursorFrame = null;
     this.liveCursor = null;
+    this.lastNeedBass = false;
+    this.scanning = false;
     this.module._qtie_set_sample_rate(sampleRate);
     this.module._qtie_set_live_capture(1);
     this.module._qtie_reset_audio();
@@ -107,7 +117,55 @@ export class AudioAnalysis {
   reset() {
     this.cursorFrame = null;
     this.liveCursor = null;
+    this.lastNeedBass = false;
     this.module._qtie_reset_audio();
+  }
+
+  // Run a bounded chunk of decoded-track calibration (Unified Pulse peak & Adaptive Wave Response).
+  pumpTrackScan(budgetMs = 6) {
+    if (!this.buffer || !this.trackRevision) {
+      this.scanning = false;
+      return false;
+    }
+    const mod = this.module;
+    if (!this.scanning) {
+      if (!mod._qtie_track_scan_needed(this.trackRevision)) return false;
+      this.scanning = Boolean(mod._qtie_track_scan_begin(
+        this.trackRevision, this.buffer.length, this.buffer.sampleRate
+      ));
+      if (!this.scanning) return false;
+    }
+
+    const left = this.channelL;
+    const right = this.channelR;
+    const deadline = performance.now() + budgetMs;
+    while (this.scanning) {
+      const reqBase = mod._qtie_track_scan_request() >> 2;
+      const req = mod.HEAPU32;
+      const needed = req[reqBase];
+      const startFrame = req[reqBase + 1];
+      const padding = req[reqBase + 2];
+      const available = req[reqBase + 3];
+      if (!needed) {
+        this.scanning = false;
+        break;
+      }
+
+      const bufBase = mod._qtie_track_scan_buffer(needed) >> 2;
+      const dst = mod.HEAPF32;
+      if (padding > 0) dst.fill(0, bufBase, bufBase + padding);
+      const dstStart = bufBase + padding;
+      for (let i = 0; i < available; ++i) {
+        const s = 0.5 * (left[startFrame + i] + right[startFrame + i]);
+        dst[dstStart + i] = Number.isFinite(s) ? (s < -1 ? -1 : (s > 1 ? 1 : s)) : 0;
+      }
+      const tailStart = padding + available;
+      if (tailStart < needed) dst.fill(0, bufBase + tailStart, bufBase + needed);
+
+      this.scanning = Boolean(mod._qtie_track_scan_step());
+      if (performance.now() >= deadline) break;
+    }
+    return this.scanning;
   }
 
   #pushFileStereo(startFrame, count, looping) {
@@ -193,6 +251,7 @@ export class AudioAnalysis {
         this.#pushFileLinearBass(playhead + bassLeadFrames - bassHist, bassHist, looping, true);
       }
       this.cursorFrame = playhead;
+      this.lastNeedBass = needBass;
       return;
     }
 
@@ -202,9 +261,15 @@ export class AudioAnalysis {
     const startCursor = this.cursorFrame;
     this.#pushFileStereo(startCursor + lookaheadFrames, step, looping);
     if (needBass) {
-      this.#pushFileLinearBass(startCursor + bassLeadFrames, step, looping, false);
+      if (!this.lastNeedBass) {
+        const bassHist = Math.round(LINEAR_BASS_HISTORY_SEC * sr);
+        this.#pushFileLinearBass(playhead + bassLeadFrames - bassHist, bassHist, looping, true);
+      } else {
+        this.#pushFileLinearBass(startCursor + bassLeadFrames, step, looping, false);
+      }
     }
     this.cursorFrame = playhead;
+    this.lastNeedBass = needBass;
   }
 
   sampleLive(contextTime, monitorDelay) {
